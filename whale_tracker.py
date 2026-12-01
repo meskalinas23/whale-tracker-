@@ -6,6 +6,7 @@ publishes an HTML report (Coin Dominance + Quality Whales + Active Whales)
 for GitHub Pages.
 """
 
+import numpy as np
 import requests
 import pandas as pd
 import datetime as dt
@@ -92,7 +93,7 @@ def parse_row(row):
         return None
 
 
-def build_shortlist(rows):
+def build_shortlist(rows, limit=SHORTLIST_SIZE):
     parsed = [p for p in (parse_row(r) for r in rows) if p is not None]
     df = pd.DataFrame(parsed)
 
@@ -103,15 +104,284 @@ def build_shortlist(rows):
     df["score"] = df["month_roi"] * 0.6 + (df["week_roi"] * 0.3) + (df["day_roi"] * 0.1)
     df = df.sort_values("score", ascending=False)
 
-    shortlist = df.head(SHORTLIST_SIZE).copy()
+    shortlist = df.head(limit).copy()
     return shortlist
+
+
+# ---------------------------------------------------------------------------
+# Deposit-adjusted performance
+# The leaderboard's ROI can be distorted by money moved in or out. For every candidate
+# wallet we pull its account-value history and its deposit/withdrawal ledger, remove the
+# cash flows, and compute a time-weighted return (each stretch between samples is measured
+# on the capital that was actually there, then chained together).
+# ---------------------------------------------------------------------------
+HL_INFO_URL = "https://api.hyperliquid.xyz/info"
+ADJ_CACHE_PATH = "wallet_adjusted.csv"
+ADJ_CANDIDATES = int(os.environ.get("ADJ_CANDIDATES", "400"))      # raw top wallets considered
+ADJ_PER_RUN_BUDGET = int(os.environ.get("ADJ_PER_RUN_BUDGET", "80"))  # wallets refreshed per run
+ADJ_REFRESH_HOURS = 24            # re-check a wallet's cash flows at most this often
+ADJ_REQUEST_PAUSE = 1.2           # seconds between calls (Hyperliquid limits heavy info calls)
+ADJ_MIN_BASE = 500.0              # ignore return of a stretch if capital was below this ($)
+ADJ_MIN_READY = 60                # need this many adjusted wallets before the ranking switches over
+BIG_DEPOSIT_FRAC = 0.25           # deposits above 25% of current balance = flag
+BIG_WITHDRAW_FRAC = 0.25          # withdrawals above 25% of starting balance = flag
+ADJ_COLUMNS = [
+    "wallet", "computed_at", "twr_1d", "twr_7d", "twr_30d", "pnl_1d", "pnl_7d", "pnl_30d",
+    "deposits_30d", "withdrawals_30d", "net_flow_30d", "av_start_30d", "check", "flags",
+]
+
+
+def hl_post(payload: dict, tries: int = 4):
+    """POST to the Hyperliquid info API with backoff on rate limits / server errors. None on failure."""
+    delay = 5
+    for attempt in range(tries):
+        try:
+            resp = requests.post(HL_INFO_URL, json=payload, headers={"Content-Type": "application/json"}, timeout=25)
+            if resp.status_code == 429 or resp.status_code >= 500:
+                time.sleep(delay)
+                delay *= 2
+                continue
+            resp.raise_for_status()
+            return resp.json()
+        except Exception:
+            time.sleep(delay)
+            delay *= 2
+    return None
+
+
+def _pairs(raw):
+    out = []
+    for item in raw or []:
+        try:
+            out.append((int(item[0]), float(item[1])))
+        except (ValueError, TypeError, IndexError):
+            continue
+    return sorted(out)
+
+
+def fetch_portfolio(wallet: str):
+    """{'day'|'week'|'month': {'av': [(ts, value)], 'pnl': [(ts, value)]}} or None."""
+    data = hl_post({"type": "portfolio", "user": wallet})
+    if not isinstance(data, list):
+        return None
+    out = {}
+    for entry in data:
+        try:
+            name, body = entry[0], entry[1]
+        except (TypeError, IndexError):
+            continue
+        out[name] = {"av": _pairs(body.get("accountValueHistory")), "pnl": _pairs(body.get("pnlHistory"))}
+    return out
+
+
+def _f(x):
+    try:
+        return float(x)
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def fetch_flows(wallet: str, start_ms: int):
+    """
+    Money that crossed the wallet's boundary: [(ts_ms, usd)], inflow positive.
+    Moves between this wallet's own perp and spot balances are ignored (not external).
+    Returns None if the lookup failed (so we never pretend there were no deposits).
+    """
+    data = hl_post({"type": "userNonFundingLedgerUpdates", "user": wallet, "startTime": start_ms})
+    if not isinstance(data, list):
+        return None
+    me = wallet.lower()
+    flows = []
+    for ev in data:
+        try:
+            t = int(ev["time"])
+            d = ev.get("delta", {})
+            kind = d.get("type")
+        except (KeyError, TypeError, ValueError):
+            continue
+        if kind == "deposit":
+            flows.append((t, abs(_f(d.get("usdc")))))
+        elif kind == "withdraw":
+            flows.append((t, -abs(_f(d.get("usdc")))))
+        elif kind in ("internalTransfer", "subAccountTransfer", "spotTransfer"):
+            amount = _f(d.get("usdc")) if kind != "spotTransfer" else _f(d.get("usdcValue") or d.get("amount"))
+            amount = abs(amount)
+            dest, src = str(d.get("destination", "")).lower(), str(d.get("user", "")).lower()
+            if dest == me and src != me:
+                flows.append((t, amount))
+            elif src == me and dest != me:
+                flows.append((t, -amount))
+    return flows
+
+
+def window_metrics(av, pnl_hist, flows):
+    """
+    Time-weighted return and true P/L over one window.
+    Between two account-value samples: profit = change in value - cash flows in that stretch;
+    capital = starting value + flows weighted by how long they were in. Stretches chain together.
+    """
+    if len(av) < 2:
+        return None
+    total_pnl, growth, skipped = 0.0, 1.0, 0
+    for (ta, va), (tb, vb) in zip(av, av[1:]):
+        span = tb - ta
+        if span <= 0:
+            continue
+        stretch = [(t, a) for t, a in flows if ta < t <= tb]
+        net = sum(a for _, a in stretch)
+        weighted = sum(a * (tb - t) / span for t, a in stretch)
+        profit = (vb - va) - net
+        total_pnl += profit
+        base = va + weighted
+        if base >= ADJ_MIN_BASE:
+            growth *= 1 + max(profit / base, -0.95)
+        else:
+            skipped += 1
+    t0, t1 = av[0][0], av[-1][0]
+    inside = [(t, a) for t, a in flows if t0 < t <= t1]
+    deposits = sum(a for _, a in inside if a > 0)
+    withdrawals = -sum(a for _, a in inside if a < 0)
+    naive = av[-1][1] - av[0][1]
+    check = "unverified"
+    if len(pnl_hist) >= 2:
+        hl_pnl = pnl_hist[-1][1] - pnl_hist[0][1]
+        tol = max(1000.0, 0.05 * max(abs(total_pnl), abs(hl_pnl)))
+        if abs(total_pnl - hl_pnl) <= tol:
+            check = "ok"          # our figure matches Hyperliquid's own profit series
+        elif abs(naive - hl_pnl) <= tol:
+            check = "hl_includes_flows"   # their profit series moves with deposits; ours strips them
+    return {"twr": growth - 1, "pnl": total_pnl, "deposits": deposits, "withdrawals": withdrawals,
+            "av_start": av[0][1], "check": check}
+
+
+def compute_wallet_adjusted(wallet: str):
+    portfolio = fetch_portfolio(wallet)
+    time.sleep(ADJ_REQUEST_PAUSE)
+    start_ms = int((time.time() - 31 * 86400) * 1000)
+    flows = fetch_flows(wallet, start_ms)
+    if portfolio is None or flows is None or "month" not in portfolio:
+        return None
+    res = {}
+    for key, name in (("1d", "day"), ("7d", "week"), ("30d", "month")):
+        w = portfolio.get(name)
+        res[key] = window_metrics(w["av"], w["pnl"], flows) if w else None
+    if res["30d"] is None:
+        return None
+    m, d, wk = res["30d"], res["1d"], res["7d"]
+    flags = []
+    cur_av = portfolio["month"]["av"][-1][1]
+    if cur_av > 0 and m["deposits"] / cur_av >= BIG_DEPOSIT_FRAC:
+        flags.append("big_deposit")
+    if m["av_start"] > 0 and m["withdrawals"] / m["av_start"] >= BIG_WITHDRAW_FRAC:
+        flags.append("big_withdrawal")
+    if m["check"] == "unverified":
+        flags.append("unverified")
+    return {
+        "wallet": wallet.lower(), "computed_at": pd.Timestamp.utcnow().isoformat(),
+        "twr_1d": d["twr"] if d else None, "twr_7d": wk["twr"] if wk else None, "twr_30d": m["twr"],
+        "pnl_1d": d["pnl"] if d else None, "pnl_7d": wk["pnl"] if wk else None, "pnl_30d": m["pnl"],
+        "deposits_30d": m["deposits"], "withdrawals_30d": m["withdrawals"],
+        "net_flow_30d": m["deposits"] - m["withdrawals"], "av_start_30d": m["av_start"],
+        "check": m["check"], "flags": ",".join(flags),
+    }
+
+
+def load_adj_cache() -> pd.DataFrame:
+    try:
+        df = pd.read_csv(ADJ_CACHE_PATH)
+        df["wallet"] = df["wallet"].str.lower()
+        return df
+    except FileNotFoundError:
+        return pd.DataFrame(columns=ADJ_COLUMNS)
+
+
+def refresh_adj_cache(cache: pd.DataFrame, priority_wallets: list, budget: int) -> pd.DataFrame:
+    """Compute adjusted stats for wallets with no/old data, highest priority first, within a budget."""
+    now = pd.Timestamp.utcnow()
+    fresh = {}
+    for _, r in cache.iterrows():
+        try:
+            age_h = (now - pd.to_datetime(r["computed_at"], utc=True)).total_seconds() / 3600
+        except Exception:
+            age_h = 1e9
+        fresh[r["wallet"]] = age_h
+    todo = []
+    seen = set()
+    for w in priority_wallets:
+        wl = w.lower()
+        if wl in seen:
+            continue
+        seen.add(wl)
+        if fresh.get(wl, 1e9) >= ADJ_REFRESH_HOURS:
+            todo.append(wl)
+    todo = todo[:budget]
+    print(f"Deposit adjustment: {len(todo)} wallet(s) to compute this run (budget {budget}).")
+    new_rows = []
+    for k, w in enumerate(todo):
+        res = compute_wallet_adjusted(w)
+        if res:
+            new_rows.append(res)
+        time.sleep(ADJ_REQUEST_PAUSE)
+        if k % 20 == 0:
+            print(f"...adjusted {k}/{len(todo)}")
+    if new_rows:
+        cache = pd.concat([cache[~cache["wallet"].isin([r["wallet"] for r in new_rows])], pd.DataFrame(new_rows)],
+                          ignore_index=True)
+        cache = cache.reindex(columns=ADJ_COLUMNS)
+        cache.to_csv(ADJ_CACHE_PATH, index=False)
+    return cache
+
+
+def apply_adjusted(df: pd.DataFrame, cache: pd.DataFrame) -> pd.DataFrame:
+    """
+    Overwrite the ROI/PnL columns with deposit-adjusted values (raw leaderboard values are kept
+    in raw_* columns). Safe to call twice. Wallets with no adjusted data keep raw numbers and
+    are marked 'unadjusted'.
+    """
+    df = df.copy()
+    for k in ("day_roi", "week_roi", "month_roi", "day_pnl", "month_pnl"):
+        if f"raw_{k}" not in df.columns:
+            df[f"raw_{k}"] = df[k] if k in df.columns else 0.0
+    for col in ("net_flow_30d", "deposits_30d", "withdrawals_30d", "check", "flags"):
+        df[col] = np.nan if col in ("net_flow_30d", "deposits_30d", "withdrawals_30d") else ""
+    lookup = cache.set_index("wallet") if len(cache) else pd.DataFrame()
+    for idx, row in df.iterrows():
+        w = str(row["wallet"]).lower()
+        if len(lookup) and w in lookup.index:
+            c = lookup.loc[w]
+            if pd.notna(c["twr_30d"]):
+                df.loc[idx, "month_roi"] = c["twr_30d"]
+                df.loc[idx, "month_pnl"] = c["pnl_30d"]
+                if pd.notna(c["twr_7d"]):
+                    df.loc[idx, "week_roi"] = c["twr_7d"]
+                if pd.notna(c["twr_1d"]):
+                    df.loc[idx, "day_roi"] = c["twr_1d"]
+                if pd.notna(c["pnl_1d"]):
+                    df.loc[idx, "day_pnl"] = c["pnl_1d"]
+                for col in ("net_flow_30d", "deposits_30d", "withdrawals_30d"):
+                    df.loc[idx, col] = c[col]
+                df.loc[idx, "check"] = c["check"]
+                df.loc[idx, "flags"] = c["flags"] if isinstance(c["flags"], str) else ""
+                continue
+        df.loc[idx, "flags"] = "unadjusted"
+    return df
+
+
+def rank_by_adjusted(candidates: pd.DataFrame, cache: pd.DataFrame):
+    """Shortlist ranked on deposit-adjusted returns. Returns (shortlist, ready_count)."""
+    df = apply_adjusted(candidates, cache)
+    ready = df[df["flags"] != "unadjusted"].copy()
+    ready = ready[ready["month_roi"] >= MIN_30D_ROI]
+    ready["score"] = ready["month_roi"] * 0.6 + ready["week_roi"] * 0.3 + ready["day_roi"] * 0.1
+    ready = ready.sort_values("score", ascending=False)
+    return ready.head(SHORTLIST_SIZE).copy(), int((df["flags"] != "unadjusted").sum())
 
 
 LOCKED_SHORTLIST_PATH = "locked_shortlist.csv"
 LOCK_REFRESH_HOURS = 48  # how often the tracked wallet set is allowed to change
 
 
-def get_locked_shortlist(fresh_shortlist: pd.DataFrame) -> pd.DataFrame:
+def get_locked_shortlist(fresh_shortlist: pd.DataFrame, lock: bool = True) -> pd.DataFrame:
     """
     Reuse the same set of tracked wallets for LOCK_REFRESH_HOURS, instead of
     re-deriving a fresh top-N every run. This keeps 'vs 24h ago' comparisons
@@ -123,7 +393,8 @@ def get_locked_shortlist(fresh_shortlist: pd.DataFrame) -> pd.DataFrame:
         locked = pd.read_csv(LOCKED_SHORTLIST_PATH)
         locked_at = pd.to_datetime(locked["locked_at"].iloc[0], utc=True)
         age_hours = (now - locked_at).total_seconds() / 3600
-        if age_hours < LOCK_REFRESH_HOURS:
+        # a lock made before deposit adjustment existed is stale: rebuild it once
+        if age_hours < LOCK_REFRESH_HOURS and ("raw_month_roi" in locked.columns or not lock):
             print(f"Using locked shortlist from {age_hours:.1f}h ago ({len(locked)} wallets).")
             # re-attach current stats (roi/pnl/volume) for the locked wallets from the fresh pull,
             # so the numbers shown are still up to date even though membership is fixed
@@ -136,6 +407,9 @@ def get_locked_shortlist(fresh_shortlist: pd.DataFrame) -> pd.DataFrame:
     except (FileNotFoundError, KeyError, IndexError):
         pass
 
+    if not lock:
+        print("Deposit-adjusted data not ready yet: showing raw shortlist, not locking it.")
+        return fresh_shortlist
     # time to create a new lock
     print(f"Locking a fresh shortlist ({len(fresh_shortlist)} wallets) for the next {LOCK_REFRESH_HOURS}h.")
     to_save = fresh_shortlist.copy()
@@ -394,7 +668,56 @@ def coin_dominance_html(df: pd.DataFrame, history_df, now, market_oi: dict = Non
     """
 
 
-def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None) -> str:
+def roi_cell(w, key):
+    """Deposit-adjusted ROI, with the raw leaderboard figure underneath when it differs."""
+    adj = float(w[key]) * 100
+    raw_val = w.get(f"raw_{key}")
+    txt = f"{adj:.1f}%"
+    try:
+        raw = float(raw_val) * 100
+        if abs(raw - adj) >= 1:
+            txt += f"<br><span class='raw'>raw {raw:.1f}%</span>"
+    except (TypeError, ValueError):
+        pass
+    return txt
+
+
+def _money(x):
+    sign = "+" if x >= 0 else "-"
+    x = abs(x)
+    if x >= 1e6:
+        return f"{sign}${x/1e6:.2f}M"
+    if x >= 1e3:
+        return f"{sign}${x/1e3:.0f}k"
+    return f"{sign}${x:.0f}"
+
+
+def flows_cell(w):
+    """Net deposits over 30 days plus warning flags."""
+    flags = str(w.get("flags", "") or "")
+    if "unadjusted" in flags:
+        return "<span class='raw'>&#9203; not adjusted yet</span>"
+    parts = []
+    net = w.get("net_flow_30d")
+    try:
+        net = float(net)
+        parts.append(_money(net))
+    except (TypeError, ValueError):
+        parts.append("n/a")
+    if "big_deposit" in flags:
+        parts.append("<span class='warn'>&#9888; big deposit</span>")
+    if "big_withdrawal" in flags:
+        parts.append("<span class='warn'>&#9888; big withdrawal</span>")
+    if "unverified" in flags:
+        parts.append("<span class='raw'>? unverified</span>")
+    return "<br>".join(parts)
+
+
+TABLE_HEAD = ("<thead><tr><th>Wallet</th><th>Account Value</th><th>Account Leverage</th><th>24h ROI</th><th>7D ROI</th>"
+              "<th>30D ROI</th><th>Net deposits 30D</th><th>30D Volume</th><th>Current Positions (top 3)</th></tr></thead>")
+
+
+def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None, adj_cache=None) -> str:
     today = dt.date.today().isoformat()
 
     quality = shortlist.head(QUALITY_TIER_SIZE)
@@ -402,6 +725,8 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None) -> str:
 
     pinned = find_pinned_in_leaderboard(leaderboard_rows or [])
     pinned_df = pd.DataFrame(list(pinned.values())) if pinned else pd.DataFrame()
+    if not pinned_df.empty and adj_cache is not None:
+        pinned_df = apply_adjusted(pinned_df, adj_cache)
 
     wallets_to_check = list(pd.concat([quality["wallet"], active["wallet"]]).unique())
     for addr in pinned.keys():
@@ -442,7 +767,7 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None) -> str:
                 rows += f"""
                 <tr>
                     <td><a href="{explorer_url}" target="_blank">{short_addr}</a>{label_html}</td>
-                    <td colspan="5" style="color:#999;">not on current leaderboard — showing live positions only</td>
+                    <td colspan="7" style="color:#999;">not on current leaderboard — showing live positions only</td>
                     <td>{positions_html}</td>
                 </tr>
                 """
@@ -453,9 +778,10 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None) -> str:
                 <td><a href="{explorer_url}" target="_blank">{short_addr}</a>{label_html}</td>
                 <td>${w['account_value']:,.0f}</td>
                 <td>{leverage_label}</td>
-                <td>{w['day_roi']*100:.1f}%</td>
-                <td>{w['week_roi']*100:.1f}%</td>
-                <td>{w['month_roi']*100:.1f}%</td>
+                <td>{roi_cell(w, 'day_roi')}</td>
+                <td>{roi_cell(w, 'week_roi')}</td>
+                <td>{roi_cell(w, 'month_roi')}</td>
+                <td>{flows_cell(w)}</td>
                 <td>${w['month_volume']:,.0f}</td>
                 <td>{positions_html}</td>
             </tr>
@@ -483,6 +809,8 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None) -> str:
         a:hover {{ text-decoration: underline; }}
         nav {{ margin-bottom: 20px; }}
         nav a {{ margin-right: 15px; }}
+        .raw {{ color: #999; font-size: 0.8em; }}
+        .warn {{ color: #b45f06; font-weight: bold; font-size: 0.85em; }}
     </style>
 </head>
 <body>
@@ -493,22 +821,22 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None) -> str:
     <h2>📊 Coin Dominance (aggregated across all tracked whales)</h2>
     {dominance_html}
 
-    {"<h2>📌 Pinned Whales (manually tracked)</h2><table><thead><tr><th>Wallet</th><th>Account Value</th><th>Account Leverage</th><th>24h ROI</th><th>7D ROI</th><th>30D ROI</th><th>30D Volume</th><th>Current Positions (top 3)</th></tr></thead><tbody>" + pinned_html + "</tbody></table>" if pinned_html else ""}
+    {"<h2>📌 Pinned Whales (manually tracked)</h2><table>" + TABLE_HEAD + "<tbody>" + pinned_html + "</tbody></table>" if pinned_html else ""}
 
     <h2>🏆 Quality Whales (top {QUALITY_TIER_SIZE} by blended score)</h2>
     <table>
-        <thead><tr><th>Wallet</th><th>Account Value</th><th>Account Leverage</th><th>24h ROI</th><th>7D ROI</th><th>30D ROI</th><th>30D Volume</th><th>Current Positions (top 3)</th></tr></thead>
+        {TABLE_HEAD}
         <tbody>{quality_html}</tbody>
     </table>
 
     <h2>🔥 Active Whales (top {QUALITY_TIER_SIZE} by today's PnL, within shortlist)</h2>
     <table>
-        <thead><tr><th>Wallet</th><th>Account Value</th><th>Account Leverage</th><th>24h ROI</th><th>7D ROI</th><th>30D ROI</th><th>30D Volume</th><th>Current Positions (top 3)</th></tr></thead>
+        {TABLE_HEAD}
         <tbody>{active_html}</tbody>
     </table>
 
     <p style="color:#555; font-size:0.85em; margin-top:20px;">
-        Shortlist criteria: account value ≥ ${MIN_ACCOUNT_VALUE:,.0f}, 30D ROI ≥ {MIN_30D_ROI*100:.0f}%,
+        ROI figures are <strong>deposit-adjusted</strong> (time-weighted return: money deposited or withdrawn is removed, the raw leaderboard figure is shown in grey when it differs). Net deposits = deposits minus withdrawals over 30 days. Shortlist criteria: account value ≥ ${MIN_ACCOUNT_VALUE:,.0f}, 30D ROI ≥ {MIN_30D_ROI*100:.0f}%,
         30D volume ≥ ${MIN_30D_VOLUME:,.0f}. Score = 0.6×30D ROI + 0.3×7D ROI + 0.1×24h ROI (early formula, will refine with backtesting).
         Click a wallet to view its full history on Hyperdash. Leverage/entry prices are size-weighted averages across tracked whales.
         This tracks public on-chain positioning only — not financial advice, and past performance doesn't guarantee future results.
@@ -524,21 +852,37 @@ def main():
     rows = fetch_leaderboard()
     print(f"Got {len(rows)} total wallets.")
 
-    fresh_shortlist = build_shortlist(rows)
-    print(f"Fresh shortlist after filtering: {len(fresh_shortlist)} wallets.")
+    candidates = build_shortlist(rows, limit=ADJ_CANDIDATES)
+    print(f"Candidates after raw filtering: {len(candidates)} wallets.")
 
-    if len(fresh_shortlist) == 0:
+    if len(candidates) == 0:
         print("No wallets passed the filters — check thresholds.")
         return
 
-    shortlist = get_locked_shortlist(fresh_shortlist)
+    # ---- deposit adjustment: refresh cached stats, most important wallets first
+    try:
+        locked_now = pd.read_csv(LOCKED_SHORTLIST_PATH)["wallet"].tolist()
+    except (FileNotFoundError, KeyError):
+        locked_now = []
+    priority = list(PINNED_WALLETS.keys()) + locked_now + candidates["wallet"].tolist()
+    adj_cache = refresh_adj_cache(load_adj_cache(), priority, ADJ_PER_RUN_BUDGET)
+
+    fresh_shortlist, ready = rank_by_adjusted(candidates, adj_cache)
+    print(f"Deposit-adjusted data ready for {ready} of {len(candidates)} candidates.")
+    if ready >= ADJ_MIN_READY and len(fresh_shortlist) > 0:
+        shortlist = get_locked_shortlist(fresh_shortlist, lock=True)
+    else:
+        # cold start: fall back to the raw ranking (not locked) until enough wallets are adjusted
+        fresh_shortlist = candidates.head(SHORTLIST_SIZE).copy()
+        shortlist = get_locked_shortlist(fresh_shortlist, lock=False)
+    shortlist = apply_adjusted(shortlist, adj_cache)
     print(f"Tracking {len(shortlist)} wallets this run.")
 
     update_history(shortlist)
     print(f"Updated {HISTORY_PATH}")
 
 
-    html = build_html_report(shortlist, rows)
+    html = build_html_report(shortlist, rows, adj_cache)
     os.makedirs("docs", exist_ok=True)
     with open("docs/index.html", "w") as f:
         f.write(html)
