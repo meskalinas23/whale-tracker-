@@ -339,9 +339,14 @@ def apply_adjusted(df: pd.DataFrame, cache: pd.DataFrame) -> pd.DataFrame:
     are marked 'unadjusted'.
     """
     df = df.copy()
+    num_cols = ("day_roi", "week_roi", "month_roi", "day_pnl", "week_pnl", "month_pnl", "account_value", "month_volume")
+    for k in num_cols:
+        if k in df.columns:
+            df[k] = pd.to_numeric(df[k], errors="coerce").fillna(0.0).astype(float)   # ints (e.g. 0) would reject decimals
     for k in ("day_roi", "week_roi", "month_roi", "day_pnl", "month_pnl"):
         if f"raw_{k}" not in df.columns:
             df[f"raw_{k}"] = df[k] if k in df.columns else 0.0
+        df[f"raw_{k}"] = pd.to_numeric(df[f"raw_{k}"], errors="coerce").fillna(0.0).astype(float)
     for col in ("net_flow_30d", "deposits_30d", "withdrawals_30d", "check", "flags"):
         df[col] = np.nan if col in ("net_flow_30d", "deposits_30d", "withdrawals_30d") else ""
     lookup = cache.set_index("wallet") if len(cache) else pd.DataFrame()
@@ -763,7 +768,8 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None, adj_cache=
             if show_label and w.get("label"):
                 label_html = f"<span style='background:#fff3cd; color:#856404; padding:1px 6px; border-radius:3px; font-size:0.8em; margin-left:4px;'>🏷️ {w['label']}</span>"
 
-            if w.get("not_on_leaderboard"):
+            nol = w.get("not_on_leaderboard")
+            if isinstance(nol, (bool, np.bool_)) and bool(nol):   # a missing value (NaN) must not count as True
                 rows += f"""
                 <tr>
                     <td><a href="{explorer_url}" target="_blank">{short_addr}</a>{label_html}</td>
