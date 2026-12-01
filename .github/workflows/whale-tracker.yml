@@ -2,8 +2,12 @@ name: Hyperliquid Whale Tracker
 
 on:
   schedule:
-    - cron: "15 * * * *"   # 15 min past every hour
+    - cron: "15 * * * *"
   workflow_dispatch:
+    inputs:
+      budget:
+        description: "How many wallets to deposit-adjust this run (80 normal, 400 for the first big run)"
+        default: "80"
 
 permissions:
   contents: write
@@ -11,6 +15,7 @@ permissions:
 jobs:
   track:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -21,15 +26,20 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install requests pandas
+        run: pip install requests pandas numpy
 
       - name: Track whales
+        env:
+          ADJ_PER_RUN_BUDGET: ${{ github.event.inputs.budget || '80' }}
         run: python whale_tracker.py
 
       - name: Commit and push results
         run: |
           git config user.name "whale-tracker-bot"
           git config user.email "whale-tracker-bot@users.noreply.github.com"
-          git add docs/ whale_history.csv coin_exposure_history.csv
+          git add docs/ whale_history.csv coin_exposure_history.csv locked_shortlist.csv
+          if [ -f wallet_adjusted.csv ]; then git add wallet_adjusted.csv; fi
           git diff --quiet && git diff --staged --quiet || git commit -m "Update whale tracker results"
+          git fetch origin main
+          git merge -X ours origin/main --no-edit || true
           git push
