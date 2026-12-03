@@ -125,8 +125,9 @@ ADJ_MIN_BASE = 500.0              # ignore return of a stretch if capital was be
 ADJ_MIN_READY = 60                # need this many adjusted wallets before the ranking switches over
 BIG_DEPOSIT_FRAC = 0.25           # deposits above 25% of current balance = flag
 BIG_WITHDRAW_FRAC = 0.25          # withdrawals above 25% of starting balance = flag
+ADJ_VERSION = 2                   # bump when the maths changes: old cached rows are then thrown away
 ADJ_COLUMNS = [
-    "wallet", "computed_at", "twr_1d", "twr_7d", "twr_30d", "pnl_1d", "pnl_7d", "pnl_30d",
+    "wallet", "version", "computed_at", "twr_1d", "twr_7d", "twr_30d", "pnl_1d", "pnl_7d", "pnl_30d",
     "deposits_30d", "withdrawals_30d", "net_flow_30d", "av_start_30d", "check", "flags",
 ]
 
@@ -203,8 +204,11 @@ def fetch_flows(wallet: str, start_ms: int):
             flows.append((t, abs(_f(d.get("usdc")))))
         elif kind == "withdraw":
             flows.append((t, -abs(_f(d.get("usdc")))))
-        elif kind in ("internalTransfer", "subAccountTransfer", "spotTransfer"):
-            amount = _f(d.get("usdc")) if kind != "spotTransfer" else _f(d.get("usdcValue") or d.get("amount"))
+        elif kind in ("internalTransfer", "subAccountTransfer", "spotTransfer", "send"):
+            if kind in ("spotTransfer", "send"):
+                amount = _f(d.get("usdcValue") or d.get("amount"))   # USD value at the time, any token
+            else:
+                amount = _f(d.get("usdc"))
             amount = abs(amount)
             dest, src = str(d.get("destination", "")).lower(), str(d.get("user", "")).lower()
             if dest == me and src != me:
@@ -216,13 +220,21 @@ def fetch_flows(wallet: str, start_ms: int):
 
 def window_metrics(av, pnl_hist, flows):
     """
-    Time-weighted return and true P/L over one window.
-    Between two account-value samples: profit = change in value - cash flows in that stretch;
-    capital = starting value + flows weighted by how long they were in. Stretches chain together.
+    Time-weighted return and true profit over one window.
+    Profit per stretch comes from Hyperliquid's own profit series (checked against real wallets:
+    it already excludes deposits and transfers). If that series is missing we fall back to
+    change in account value minus cash flows. The ledger is used to size the capital that was
+    really in the account for each stretch (starting value + flows weighted by time in), so
+    the return is a proper percentage. Stretches are chained together.
     """
     if len(av) < 2:
         return None
-    total_pnl, growth, skipped = 0.0, 1.0, 0
+    have_pnl = len(pnl_hist) >= 2
+    if have_pnl:
+        pt = np.array([t for t, _ in pnl_hist], dtype=float)
+        pv = np.array([v for _, v in pnl_hist], dtype=float)
+        pnl_at = lambda t: float(np.interp(t, pt, pv))   # value at a time (clamped at the ends)
+    total_pnl, mine_total, growth, skipped = 0.0, 0.0, 1.0, 0
     for (ta, va), (tb, vb) in zip(av, av[1:]):
         span = tb - ta
         if span <= 0:
@@ -230,7 +242,9 @@ def window_metrics(av, pnl_hist, flows):
         stretch = [(t, a) for t, a in flows if ta < t <= tb]
         net = sum(a for _, a in stretch)
         weighted = sum(a * (tb - t) / span for t, a in stretch)
-        profit = (vb - va) - net
+        mine = (vb - va) - net                      # value change minus cash flows
+        profit = (pnl_at(tb) - pnl_at(ta)) if have_pnl else mine
+        mine_total += mine
         total_pnl += profit
         base = va + weighted
         if base >= ADJ_MIN_BASE:
@@ -241,15 +255,11 @@ def window_metrics(av, pnl_hist, flows):
     inside = [(t, a) for t, a in flows if t0 < t <= t1]
     deposits = sum(a for _, a in inside if a > 0)
     withdrawals = -sum(a for _, a in inside if a < 0)
-    naive = av[-1][1] - av[0][1]
     check = "unverified"
-    if len(pnl_hist) >= 2:
-        hl_pnl = pnl_hist[-1][1] - pnl_hist[0][1]
-        tol = max(1000.0, 0.05 * max(abs(total_pnl), abs(hl_pnl)))
-        if abs(total_pnl - hl_pnl) <= tol:
-            check = "ok"          # our figure matches Hyperliquid's own profit series
-        elif abs(naive - hl_pnl) <= tol:
-            check = "hl_includes_flows"   # their profit series moves with deposits; ours strips them
+    if have_pnl:
+        tol = max(1000.0, 0.05 * max(abs(total_pnl), abs(mine_total)))
+        if abs(total_pnl - mine_total) <= tol:
+            check = "ok"      # our ledger accounting and Hyperliquid's profit series agree
     return {"twr": growth - 1, "pnl": total_pnl, "deposits": deposits, "withdrawals": withdrawals,
             "av_start": av[0][1], "check": check}
 
@@ -277,7 +287,7 @@ def compute_wallet_adjusted(wallet: str):
     if m["check"] == "unverified":
         flags.append("unverified")
     return {
-        "wallet": wallet.lower(), "computed_at": pd.Timestamp.utcnow().isoformat(),
+        "wallet": wallet.lower(), "version": ADJ_VERSION, "computed_at": pd.Timestamp.utcnow().isoformat(),
         "twr_1d": d["twr"] if d else None, "twr_7d": wk["twr"] if wk else None, "twr_30d": m["twr"],
         "pnl_1d": d["pnl"] if d else None, "pnl_7d": wk["pnl"] if wk else None, "pnl_30d": m["pnl"],
         "deposits_30d": m["deposits"], "withdrawals_30d": m["withdrawals"],
@@ -290,7 +300,9 @@ def load_adj_cache() -> pd.DataFrame:
     try:
         df = pd.read_csv(ADJ_CACHE_PATH)
         df["wallet"] = df["wallet"].str.lower()
-        return df
+        if "version" not in df.columns:
+            return pd.DataFrame(columns=ADJ_COLUMNS)
+        return df[df["version"] == ADJ_VERSION].copy()    # rows from older maths are discarded
     except FileNotFoundError:
         return pd.DataFrame(columns=ADJ_COLUMNS)
 
