@@ -410,8 +410,9 @@ def get_locked_shortlist(fresh_shortlist: pd.DataFrame, lock: bool = True) -> pd
         locked = pd.read_csv(LOCKED_SHORTLIST_PATH)
         locked_at = pd.to_datetime(locked["locked_at"].iloc[0], utc=True)
         age_hours = (now - locked_at).total_seconds() / 3600
-        # a lock made before deposit adjustment existed is stale: rebuild it once
-        if age_hours < LOCK_REFRESH_HOURS and ("raw_month_roi" in locked.columns or not lock):
+        # a lock made with older adjustment maths is stale: rebuild it
+        made_with_current_maths = ("adj_version" in locked.columns and int(locked["adj_version"].iloc[0]) == ADJ_VERSION)
+        if age_hours < LOCK_REFRESH_HOURS and (made_with_current_maths or not lock):
             print(f"Using locked shortlist from {age_hours:.1f}h ago ({len(locked)} wallets).")
             # re-attach current stats (roi/pnl/volume) for the locked wallets from the fresh pull,
             # so the numbers shown are still up to date even though membership is fixed
@@ -431,6 +432,7 @@ def get_locked_shortlist(fresh_shortlist: pd.DataFrame, lock: bool = True) -> pd
     print(f"Locking a fresh shortlist ({len(fresh_shortlist)} wallets) for the next {LOCK_REFRESH_HOURS}h.")
     to_save = fresh_shortlist.copy()
     to_save["locked_at"] = now.isoformat()
+    to_save["adj_version"] = ADJ_VERSION
     to_save.to_csv(LOCKED_SHORTLIST_PATH, index=False)
     return fresh_shortlist
 
