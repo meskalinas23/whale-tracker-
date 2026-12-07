@@ -834,7 +834,7 @@ def build_html_report(shortlist: pd.DataFrame, leaderboard_rows=None, adj_cache=
     </style>
 </head>
 <body>
-    <nav><strong>Hyperliquid Whales</strong> | <a href="robinhood.html">Robinhood Chain</a></nav>
+    <nav><strong>Hyperliquid Whales</strong> | <a href="stocks.html">TradFi (Hyperliquid)</a> | <a href="robinhood.html">Robinhood Chain</a></nav>
     <h1>Hyperliquid Whale Tracker</h1>
     <p class="updated">Last updated: {today}</p>
 
