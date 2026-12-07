@@ -1,0 +1,38 @@
+name: Hyperliquid TradFi Whales
+
+on:
+  schedule:
+    - cron: "40 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  stocks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests pandas numpy
+
+      - name: Build TradFi whale page
+        run: python hl_stocks.py
+
+      - name: Commit and push results
+        run: |
+          git config user.name "whale-tracker-bot"
+          git config user.email "whale-tracker-bot@users.noreply.github.com"
+          if [ -f docs/stocks.html ]; then git add docs/stocks.html; fi
+          git diff --quiet && git diff --staged --quiet || git commit -m "Update TradFi whale page"
+          git fetch origin main
+          git merge -X ours origin/main --no-edit || true
+          git push
